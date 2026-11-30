@@ -75,9 +75,13 @@ mock.module(
 );
 
 const { POST } = await import('./route');
-const { getDb, insertSubmission, setSubmissionApproved } = await import(
-  '@/lib/server/db'
-);
+const {
+  NEWSLETTER_CRON,
+  getDb,
+  getLastCronRun,
+  insertSubmission,
+  setSubmissionApproved,
+} = await import('@/lib/server/db');
 
 function cronRequest() {
   return new Request('http://localhost:3000/api/cron/newsletter', {
@@ -106,6 +110,7 @@ function unsentCount() {
 describe('POST /api/cron/newsletter', () => {
   beforeEach(() => {
     getDb().exec('DELETE FROM submissions');
+    getDb().exec('DELETE FROM cron_runs');
     const submission = insertSubmission({
       headline: 'Drummer wanted',
       details: 'Details',
@@ -133,6 +138,29 @@ describe('POST /api/cron/newsletter', () => {
       ['musician0@example.com', 'musician2@example.com'],
     ]);
     assert.equal(unsentCount(), 0);
+    assert.ok(getLastCronRun(NEWSLETTER_CRON));
+  });
+
+  it('records a run when there is nothing to send', async () => {
+    getDb().exec('DELETE FROM submissions');
+
+    const res = await POST(cronRequest());
+
+    assert.equal(res.status, 200);
+    assert.equal(batchAttempts.length, 0);
+    assert.ok(getLastCronRun(NEWSLETTER_CRON));
+  });
+
+  it('does not record a run for an unauthorized request', async () => {
+    const res = await POST(
+      new Request('http://localhost:3000/api/cron/newsletter', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer wrong' },
+      })
+    );
+
+    assert.equal(res.status, 401);
+    assert.equal(getLastCronRun(NEWSLETTER_CRON), undefined);
   });
 
   it('sends to every page of contacts', async () => {
@@ -165,6 +193,7 @@ describe('POST /api/cron/newsletter', () => {
     assert.equal(res.status, 500);
     assert.equal(batchAttempts.length, 3);
     assert.equal(unsentCount(), 1);
+    assert.equal(getLastCronRun(NEWSLETTER_CRON), undefined);
   });
 
   it('marks sent but reports failure when only some batches fail', async () => {

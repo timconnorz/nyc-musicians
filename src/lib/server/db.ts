@@ -22,6 +22,8 @@ type SubmissionRow = Omit<Submission, 'approved'> & { approved: number | null };
 
 let db: Database.Database | null = null;
 
+export const NEWSLETTER_CRON = 'newsletter';
+
 export function getDb() {
   if (!db) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -44,7 +46,18 @@ export function getDb() {
         created_at INTEGER NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0
       );
+
+      -- When each cron job last finished successfully, read by /health
+      CREATE TABLE IF NOT EXISTS cron_runs (
+        name TEXT PRIMARY KEY,
+        completed_at TEXT NOT NULL
+      );
     `);
+    // Seed the heartbeat the first time the table exists, so a fresh
+    // database gets one full window before /health expects a real run
+    db.prepare(
+      `INSERT OR IGNORE INTO cron_runs (name, completed_at) VALUES (?, ?)`
+    ).run(NEWSLETTER_CRON, new Date().toISOString());
   }
   return db;
 }
@@ -111,4 +124,23 @@ export function markSubmissionsSent(ids: number[]) {
   getDb().transaction(() => {
     for (const id of ids) markSent.run(sentAt, id);
   })();
+}
+
+export function recordCronRun(name: string) {
+  getDb()
+    .prepare<[string, string]>(
+      `INSERT INTO cron_runs (name, completed_at) VALUES (?, ?)
+       ON CONFLICT (name) DO UPDATE SET completed_at = excluded.completed_at`
+    )
+    .run(name, new Date().toISOString());
+}
+
+// ISO timestamp of the job's last successful run, if any
+export function getLastCronRun(name: string) {
+  return getDb()
+    .prepare<
+      [string],
+      { completed_at: string }
+    >('SELECT completed_at FROM cron_runs WHERE name = ?')
+    .get(name)?.completed_at;
 }

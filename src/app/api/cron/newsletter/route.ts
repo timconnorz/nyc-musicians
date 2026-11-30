@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server';
 import {
+  NEWSLETTER_CRON,
   getUnsentApprovedSubmissions,
   markSubmissionsSent,
+  recordCronRun,
 } from '@/lib/server/db';
 import {
   getResend,
@@ -13,6 +15,20 @@ import { generateUnsubscribeLink } from '@/lib/server/resend';
 import { assessPendingSubmissions } from '@/lib/server/ai';
 
 export async function POST(request: Request) {
+  const response = await runNewsletter(request);
+  // Heartbeat for /health. Only a run that finished without error counts,
+  // whether or not it had anything to send.
+  if (response.status === 200) {
+    try {
+      recordCronRun(NEWSLETTER_CRON);
+    } catch (error) {
+      console.error('Failed to record newsletter cron run:', error);
+    }
+  }
+  return response;
+}
+
+async function runNewsletter(request: Request) {
   try {
     console.log('STARTING NEWSLETTER CRON JOB');
 
