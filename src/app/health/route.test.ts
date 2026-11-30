@@ -23,7 +23,15 @@ let anthropicStatus = 200;
 
 const { GET } = await import('./route');
 const { healthResponse, runChecks } = await import('@/lib/server/health');
-const { getDb } = await import('@/lib/server/db');
+const { NEWSLETTER_CRON, getDb, recordCronRun } = await import(
+  '@/lib/server/db'
+);
+
+function setLastCronRun(iso: string) {
+  getDb()
+    .prepare('UPDATE cron_runs SET completed_at = ? WHERE name = ?')
+    .run(iso, NEWSLETTER_CRON);
+}
 
 function daysAgoIso(days: number) {
   return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
@@ -52,6 +60,7 @@ describe('GET /health', () => {
     Object.assign(process.env, env);
     anthropicStatus = 200;
     getDb().exec('DELETE FROM submissions');
+    recordCronRun(NEWSLETTER_CRON);
   });
 
   it('returns 200 with no errors when healthy', async () => {
@@ -62,7 +71,7 @@ describe('GET /health', () => {
     assert.deepEqual(await res.json(), { errors: [] });
   });
 
-  it('returns 503 when the newsletter cron has stopped sending', async () => {
+  it('returns 503 when an approved post has gone unsent', async () => {
     getDb()
       .prepare(
         `INSERT INTO submissions (created_at, headline, details, user_email, approved)
@@ -73,7 +82,34 @@ describe('GET /health', () => {
     const res = await GET();
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), {
-      errors: ['newsletter: approved post unsent for 10d, cron not running'],
+      errors: ['newsletter: approved post unsent for 10d'],
+    });
+  });
+
+  it('reports a newsletter cron that stopped running, with nothing to send', async () => {
+    setLastCronRun(daysAgoIso(6));
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: ['newsletter-cron: no successful run in 6d'],
+    });
+  });
+
+  it('allows the normal 4-day gap between newsletter runs', async () => {
+    setLastCronRun(daysAgoIso(4.5));
+
+    const res = await GET();
+    assert.equal(res.status, 200);
+  });
+
+  it('reports a newsletter cron with no recorded run', async () => {
+    getDb().exec('DELETE FROM cron_runs');
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: ['newsletter-cron: no successful run recorded'],
     });
   });
 

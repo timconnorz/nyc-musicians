@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { Resend } from 'resend';
 import { ASSESSMENT_MODEL } from './ai';
-import { getDb } from './db';
+import { NEWSLETTER_CRON, getDb, getLastCronRun } from './db';
 
 // Read-only checks behind GET /health, polled daily by the project monitor.
 // Every error string can wake someone up, so only report things that mean
@@ -13,9 +13,10 @@ const CHECK_TIMEOUT_MS = 3000;
 const HOUR_MS = 60 * 60 * 1000;
 
 // The newsletter cron runs Mondays and Thursdays at 12:00 UTC (set on
-// Railway), so an approved post should never wait longer than 4 days.
-// Allow an extra day of slack before alerting.
+// Railway), so the longest gap between runs is 4 days and an approved post
+// should never wait longer than that. Allow an extra day of slack for both.
 const NEWSLETTER_MAX_PENDING_HOURS = 5 * 24;
+const NEWSLETTER_CRON_MAX_GAP_HOURS = 5 * 24;
 // Submissions are assessed by the LLM right after they are created
 const ASSESSMENT_GRACE_HOURS = 1;
 // Ignore unassessed submissions older than this so a single historical
@@ -88,8 +89,23 @@ export const checks: Check[] = [
       if (!oldest) return;
       const hours = hoursSince(oldest.created_at);
       if (hours > NEWSLETTER_MAX_PENDING_HOURS) {
+        // The cron check below covers runs stopping, so this one fires
+        // when runs happen but sending fails
         throw new HealthError(
-          `approved post unsent for ${Math.floor(hours / 24)}d, cron not running`
+          `approved post unsent for ${Math.floor(hours / 24)}d`
+        );
+      }
+    },
+  ],
+  [
+    'newsletter-cron',
+    async () => {
+      const last = getLastCronRun(NEWSLETTER_CRON);
+      if (!last) throw new HealthError('no successful run recorded');
+      const hours = hoursSince(last);
+      if (hours > NEWSLETTER_CRON_MAX_GAP_HOURS) {
+        throw new HealthError(
+          `no successful run in ${Math.floor(hours / 24)}d`
         );
       }
     },
