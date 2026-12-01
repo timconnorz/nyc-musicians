@@ -52,6 +52,14 @@ export function getDb() {
         name TEXT PRIMARY KEY,
         completed_at TEXT NOT NULL
       );
+
+      -- When each subscriber was last sent the newsletter and whether that
+      -- send succeeded (0/1), read by /health to spot failed deliveries
+      CREATE TABLE IF NOT EXISTS newsletter_recipients (
+        email TEXT PRIMARY KEY,
+        last_attempt_at TEXT NOT NULL,
+        delivered INTEGER NOT NULL
+      );
     `);
     // Seed the heartbeat the first time the table exists, so a fresh
     // database gets one full window before /health expects a real run
@@ -143,4 +151,32 @@ export function getLastCronRun(name: string) {
       { completed_at: string }
     >('SELECT completed_at FROM cron_runs WHERE name = ?')
     .get(name)?.completed_at;
+}
+
+/** Record that the newsletter was sent to these addresses, and whether it got through */
+export function recordNewsletterDeliveries(
+  emails: string[],
+  delivered: boolean
+) {
+  const now = new Date().toISOString();
+  const upsert = getDb().prepare<[string, string, number]>(
+    `INSERT INTO newsletter_recipients (email, last_attempt_at, delivered)
+     VALUES (?, ?, ?)
+     ON CONFLICT (email) DO UPDATE SET
+       last_attempt_at = excluded.last_attempt_at,
+       delivered = excluded.delivered`
+  );
+  getDb().transaction(() => {
+    for (const email of emails) upsert.run(email, now, delivered ? 1 : 0);
+  })();
+}
+
+// Recipients sent the newsletter since `since` whose latest send failed
+export function countUndeliveredNewsletterRecipients(since: string) {
+  return getDb()
+    .prepare<[string], { count: number }>(
+      `SELECT COUNT(*) AS count FROM newsletter_recipients
+       WHERE last_attempt_at > ? AND delivered = 0`
+    )
+    .get(since)!.count;
 }

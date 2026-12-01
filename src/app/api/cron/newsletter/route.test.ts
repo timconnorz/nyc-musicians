@@ -98,6 +98,15 @@ function makeContacts(count: number) {
   }));
 }
 
+function deliveries() {
+  return getDb()
+    .prepare<
+      [],
+      { email: string; delivered: number }
+    >('SELECT email, delivered FROM newsletter_recipients ORDER BY email')
+    .all();
+}
+
 function unsentCount() {
   return getDb()
     .prepare<
@@ -111,6 +120,7 @@ describe('POST /api/cron/newsletter', () => {
   beforeEach(() => {
     getDb().exec('DELETE FROM submissions');
     getDb().exec('DELETE FROM cron_runs');
+    getDb().exec('DELETE FROM newsletter_recipients');
     const submission = insertSubmission({
       headline: 'Drummer wanted',
       details: 'Details',
@@ -139,6 +149,10 @@ describe('POST /api/cron/newsletter', () => {
     ]);
     assert.equal(unsentCount(), 0);
     assert.ok(getLastCronRun(NEWSLETTER_CRON));
+    assert.deepEqual(deliveries(), [
+      { email: 'musician0@example.com', delivered: 1 },
+      { email: 'musician2@example.com', delivered: 1 },
+    ]);
   });
 
   it('records a run when there is nothing to send', async () => {
@@ -207,5 +221,24 @@ describe('POST /api/cron/newsletter', () => {
     // First batch once, second batch three times
     assert.equal(batchAttempts.length, 4);
     assert.equal(unsentCount(), 0);
+    const results = deliveries();
+    assert.equal(results.length, 150);
+    assert.equal(results.filter(r => !r.delivered).length, 50);
+    assert.ok(
+      results
+        .filter(r => !r.delivered)
+        .every(r => Number(r.email.match(/\d+/)![0]) >= 100)
+    );
+  });
+
+  it('records every recipient as undelivered when every batch fails', async () => {
+    failingBatches.add('musician0@example.com');
+
+    await POST(cronRequest());
+
+    assert.deepEqual(
+      deliveries().map(r => r.delivered),
+      [0, 0, 0]
+    );
   });
 });

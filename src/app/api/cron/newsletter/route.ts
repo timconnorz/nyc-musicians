@@ -4,6 +4,7 @@ import {
   getUnsentApprovedSubmissions,
   markSubmissionsSent,
   recordCronRun,
+  recordNewsletterDeliveries,
 } from '@/lib/server/db';
 import {
   getResend,
@@ -127,9 +128,13 @@ async function runNewsletter(request: Request) {
         };
       });
 
+      let sent = false;
       for (let attempt = 1; attempt <= 3; attempt++) {
         const { error } = await resend.batch.send(emails);
-        if (!error) return true;
+        if (!error) {
+          sent = true;
+          break;
+        }
         console.error(
           `Error sending batch (attempt ${attempt}): ${error.name}: ${error.message}`
         );
@@ -137,7 +142,17 @@ async function runNewsletter(request: Request) {
           await new Promise(resolve => setTimeout(resolve, attempt * 2000));
         }
       }
-      return false;
+      // For /health. A failure here must not fail the run, or batches that
+      // already went out would be sent again next time.
+      try {
+        recordNewsletterDeliveries(
+          batch.map(contact => contact.email),
+          sent
+        );
+      } catch (error) {
+        console.error('Failed to record newsletter deliveries:', error);
+      }
+      return sent;
     };
 
     const batches = [];

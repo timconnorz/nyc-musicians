@@ -25,9 +25,8 @@ let resendError: { status: number; name: string } | null = null;
 
 const { GET } = await import('./route');
 const { healthResponse, runChecks } = await import('@/lib/server/health');
-const { NEWSLETTER_CRON, getDb, recordCronRun } = await import(
-  '@/lib/server/db'
-);
+const { NEWSLETTER_CRON, getDb, recordCronRun, recordNewsletterDeliveries } =
+  await import('@/lib/server/db');
 
 function setLastCronRun(iso: string) {
   getDb()
@@ -37,6 +36,14 @@ function setLastCronRun(iso: string) {
 
 function daysAgoIso(days: number) {
   return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+function setLastAttempt(email: string, iso: string) {
+  getDb()
+    .prepare(
+      'UPDATE newsletter_recipients SET last_attempt_at = ? WHERE email = ?'
+    )
+    .run(iso, email);
 }
 
 describe('GET /health', () => {
@@ -73,6 +80,7 @@ describe('GET /health', () => {
     anthropicStatus = 200;
     resendError = null;
     getDb().exec('DELETE FROM submissions');
+    getDb().exec('DELETE FROM newsletter_recipients');
     recordCronRun(NEWSLETTER_CRON);
   });
 
@@ -128,6 +136,56 @@ describe('GET /health', () => {
         'The newsletter job has no record of ever running successfully.',
       ],
     });
+  });
+
+  it('reports subscribers whose latest newsletter failed to send', async () => {
+    recordNewsletterDeliveries(['a@example.com'], true);
+    recordNewsletterDeliveries(['b@example.com', 'c@example.com'], false);
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        "2 subscribers didn't get the latest newsletter because sending failed.",
+      ],
+    });
+  });
+
+  it('uses the singular for one subscriber who missed the newsletter', async () => {
+    recordNewsletterDeliveries(['b@example.com'], false);
+
+    const res = await GET();
+    assert.deepEqual(await res.json(), {
+      errors: [
+        "1 subscriber didn't get the latest newsletter because sending failed.",
+      ],
+    });
+  });
+
+  it('clears a failed send once a later newsletter reaches the subscriber', async () => {
+    recordNewsletterDeliveries(['b@example.com'], false);
+    setLastAttempt('b@example.com', daysAgoIso(3));
+    recordNewsletterDeliveries(['b@example.com'], true);
+
+    const res = await GET();
+    assert.equal(res.status, 200);
+  });
+
+  it('reports a subscriber whose earlier sends worked but latest failed', async () => {
+    recordNewsletterDeliveries(['b@example.com'], true);
+    setLastAttempt('b@example.com', daysAgoIso(3));
+    recordNewsletterDeliveries(['b@example.com'], false);
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+  });
+
+  it('forgets failed sends to people no longer being sent the newsletter', async () => {
+    recordNewsletterDeliveries(['b@example.com'], false);
+    setLastAttempt('b@example.com', daysAgoIso(8));
+
+    const res = await GET();
+    assert.equal(res.status, 200);
   });
 
   it('reports submissions the LLM never assessed', async () => {
