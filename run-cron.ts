@@ -1,10 +1,7 @@
-import https from 'https';
-import http from 'http';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, resolve } from 'path';
-import { NextResponse } from 'next/server';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -42,24 +39,35 @@ if (!cronKey) {
   process.exit(1);
 }
 
-// Use http for localhost, https for other URLs
-const protocol = url.hostname === 'localhost' ? http : https;
+// Exit non-zero on any failure so Railway marks the run as failed. The
+// newsletter route returns 200 only when the run completed.
+async function main() {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cronKey}` },
+      // Sending retries failed batches, so allow plenty of time
+      signal: AbortSignal.timeout(5 * 60 * 1000),
+    });
+  } catch (error) {
+    console.error('Error during request:', error);
+    process.exit(1);
+  }
 
-protocol
-  .request(
-    url.toString(),
-    { method: 'POST', headers: { Authorization: `Bearer ${cronKey}` } },
-    res => {
-      let data = '';
-      res.on('data', chunk => (data += chunk));
-      res.on('end', () => {
-        try {
-          console.log(JSON.parse(data));
-        } catch (error) {
-          console.error('Error parsing response:', data);
-        }
-      });
-    }
-  )
-  .on('error', err => console.error('Error during request:', err))
-  .end();
+  const text = await res.text();
+  let body: unknown = text;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    // Not JSON; log the raw text below
+  }
+
+  if (!res.ok) {
+    console.error(`Newsletter cron failed with status ${res.status}:`, body);
+    process.exit(1);
+  }
+  console.log(body);
+}
+
+main();
