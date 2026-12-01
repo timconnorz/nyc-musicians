@@ -14,7 +14,12 @@ import {
 // Each string is shown as a bullet in a phone notification, so write it as
 // one plain-English sentence a non-engineer can understand at a glance.
 
-export type Check = [name: string, run: () => Promise<void>];
+// A check can set its own timeout in place of the default
+export type Check = [
+  name: string,
+  run: () => Promise<void>,
+  timeoutMs?: number,
+];
 
 const CHECK_TIMEOUT_MS = 3000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -56,9 +61,17 @@ const CHECK_LABELS: Record<string, string> = {
   assessment: 'post screening',
   anthropic: 'Anthropic',
   resend: 'email service',
+  contacts: 'contact limit',
 };
 
 const MAX_MESSAGE_LENGTH = 100;
+
+// Resend's free marketing plan sends broadcasts to up to 1,000 contacts.
+// To be safe this counts every contact in the account, including
+// unsubscribed ones and the test segment's, not just newsletter subscribers.
+const CONTACT_LIMIT = 1000;
+// Counting takes one Resend call per 100 contacts, up to 11 calls
+const CONTACT_CHECK_TIMEOUT_MS = 10_000;
 
 const RESEND_KEY_ERRORS = new Set<string>([
   'missing_api_key',
@@ -275,6 +288,34 @@ export const checks: Check[] = [
       throw new Error(`Resend error ${error.name}`);
     },
   ],
+  [
+    'contacts',
+    async () => {
+      const key = process.env.RESEND_API_KEY;
+      // The resend check reports a missing key
+      if (!key) return;
+      const resend = new Resend(key);
+      // Count only far enough to know whether the limit is passed
+      let count = 0;
+      let after: string | undefined;
+      for (;;) {
+        const { data, error } = await resend.contacts.list({
+          limit: 100,
+          ...(after ? { after } : {}),
+        });
+        if (error) throw new Error(`Resend error ${error.name}`);
+        count += data.data.length;
+        if (count > CONTACT_LIMIT) {
+          throw new HealthError(
+            `The email service has over ${CONTACT_LIMIT.toLocaleString('en-US')} contacts, the free plan's limit, so newsletters may not reach everyone.`
+          );
+        }
+        if (!data.has_more || !data.data.length) return;
+        after = data.data[data.data.length - 1].id;
+      }
+    },
+    CONTACT_CHECK_TIMEOUT_MS,
+  ],
 ];
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string) {
@@ -302,8 +343,12 @@ export async function runChecks(
   timeoutMs = CHECK_TIMEOUT_MS
 ) {
   const results = await Promise.allSettled(
-    toRun.map(([name, run]) =>
-      withTimeout(Promise.resolve().then(run), timeoutMs, labelFor(name))
+    toRun.map(([name, run, checkTimeoutMs]) =>
+      withTimeout(
+        Promise.resolve().then(run),
+        checkTimeoutMs ?? timeoutMs,
+        labelFor(name)
+      )
     )
   );
   return results.flatMap((result, i) => {
