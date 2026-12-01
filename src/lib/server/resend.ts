@@ -1,5 +1,4 @@
-import { Contact, Resend } from 'resend';
-import jwt from 'jsonwebtoken';
+import { Resend } from 'resend';
 if (!process.env.RESEND_API_KEY) {
   throw new Error('RESEND_API_KEY is not set');
 }
@@ -24,45 +23,8 @@ export function getSegmentId() {
   return process.env.RESEND_AUDIENCE_ID;
 }
 
-/** Every contact in the newsletter segment, following pagination */
-export async function listSegmentContacts() {
-  const segmentId = getSegmentId();
-  const contacts: Contact[] = [];
-  let after: string | undefined;
-  for (;;) {
-    // The SDK returns API errors rather than throwing them
-    const { data, error } = await getResend().contacts.list({
-      segmentId,
-      limit: 100,
-      ...(after ? { after } : {}),
-    });
-    if (error) {
-      throw new Error(
-        `Resend contacts fetch failed: ${error.name}: ${error.message}`
-      );
-    }
-    contacts.push(...data.data);
-    if (!data.has_more || !data.data.length) return contacts;
-    after = data.data[data.data.length - 1].id;
-  }
-}
-
+// Payload of the signed unsubscribe links in newsletters sent before the
+// switch to broadcasts. Those links stay valid for 30 days.
 export interface UnsubscribeRequestJWTPayload {
   contactId: string;
-}
-
-export function generateUnsubscribeLink(contactId: string) {
-  if (!process.env.UNSUBSCRIBE_KEY) {
-    throw new Error('UNSUBSCRIBE_KEY is not set');
-  }
-  const payload: UnsubscribeRequestJWTPayload = {
-    contactId,
-  };
-  const token = jwt.sign(payload, process.env.UNSUBSCRIBE_KEY, {
-    expiresIn: '30d',
-  });
-  if (!process.env.NEXT_PUBLIC_APP_URL) {
-    throw new Error('NEXT_PUBLIC_APP_URL is not set');
-  }
-  return `${process.env.NEXT_PUBLIC_APP_URL}/unsubscribe?token=${token}`;
 }

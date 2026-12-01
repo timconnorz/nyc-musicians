@@ -22,10 +22,12 @@ const realFetch = globalThis.fetch;
 let anthropicStatus = 200;
 // null means a healthy segment lookup
 let resendError: { status: number; name: string } | null = null;
+let broadcastStatus = 'sent';
+const broadcastLookups: string[] = [];
 
 const { GET } = await import('./route');
 const { healthResponse, runChecks } = await import('@/lib/server/health');
-const { NEWSLETTER_CRON, getDb, recordCronRun, recordNewsletterDeliveries } =
+const { NEWSLETTER_CRON, getDb, recordCronRun, recordNewsletterSend } =
   await import('@/lib/server/db');
 
 function setLastCronRun(iso: string) {
@@ -38,12 +40,12 @@ function daysAgoIso(days: number) {
   return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 }
 
-function setLastAttempt(email: string, iso: string) {
-  getDb()
-    .prepare(
-      'UPDATE newsletter_recipients SET last_attempt_at = ? WHERE email = ?'
-    )
-    .run(iso, email);
+function setLastSendTime(iso: string) {
+  getDb().prepare('UPDATE newsletter_sends SET attempted_at = ?').run(iso);
+}
+
+function hoursAgoIso(hours: number) {
+  return new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
 }
 
 describe('GET /health', () => {
@@ -52,6 +54,15 @@ describe('GET /health', () => {
       const url = String(input);
       if (url.startsWith('https://api.anthropic.com/')) {
         return new Response('{}', { status: anthropicStatus });
+      }
+      if (url.startsWith('https://api.resend.com/broadcasts/')) {
+        const id = url.split('/').pop()!;
+        broadcastLookups.push(id);
+        return Response.json({
+          object: 'broadcast',
+          id,
+          status: broadcastStatus,
+        });
       }
       if (url.startsWith('https://api.resend.com/')) {
         if (resendError) {
@@ -80,7 +91,9 @@ describe('GET /health', () => {
     anthropicStatus = 200;
     resendError = null;
     getDb().exec('DELETE FROM submissions');
-    getDb().exec('DELETE FROM newsletter_recipients');
+    getDb().exec('DELETE FROM newsletter_sends');
+    broadcastStatus = 'sent';
+    broadcastLookups.length = 0;
     recordCronRun(NEWSLETTER_CRON);
   });
 
@@ -138,54 +151,59 @@ describe('GET /health', () => {
     });
   });
 
-  it('reports subscribers whose latest newsletter failed to send', async () => {
-    recordNewsletterDeliveries(['a@example.com'], true);
-    recordNewsletterDeliveries(['b@example.com', 'c@example.com'], false);
+  it('reports a newsletter broadcast the email service rejected', async () => {
+    recordNewsletterSend({ broadcastId: null });
 
     const res = await GET();
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), {
       errors: [
-        "2 subscribers didn't get the latest newsletter because sending failed.",
+        'The email service rejected the latest newsletter, so subscribers never got it.',
       ],
     });
   });
 
-  it('uses the singular for one subscriber who missed the newsletter', async () => {
-    recordNewsletterDeliveries(['b@example.com'], false);
-
-    const res = await GET();
-    assert.deepEqual(await res.json(), {
-      errors: [
-        "1 subscriber didn't get the latest newsletter because sending failed.",
-      ],
-    });
-  });
-
-  it('clears a failed send once a later newsletter reaches the subscriber', async () => {
-    recordNewsletterDeliveries(['b@example.com'], false);
-    setLastAttempt('b@example.com', daysAgoIso(3));
-    recordNewsletterDeliveries(['b@example.com'], true);
+  it('clears a rejected newsletter once a later broadcast goes out', async () => {
+    recordNewsletterSend({ broadcastId: null });
+    recordNewsletterSend({ broadcastId: 'broadcast-2' });
+    setLastSendTime(hoursAgoIso(2));
 
     const res = await GET();
     assert.equal(res.status, 200);
+    assert.deepEqual(broadcastLookups, ['broadcast-2']);
   });
 
-  it('reports a subscriber whose earlier sends worked but latest failed', async () => {
-    recordNewsletterDeliveries(['b@example.com'], true);
-    setLastAttempt('b@example.com', daysAgoIso(3));
-    recordNewsletterDeliveries(['b@example.com'], false);
+  it('reports a broadcast that still has not gone out after an hour', async () => {
+    recordNewsletterSend({ broadcastId: 'broadcast-1' });
+    setLastSendTime(hoursAgoIso(3));
+    broadcastStatus = 'queued';
 
     const res = await GET();
     assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        "The latest newsletter still hasn't gone out 3 hours after it was handed to the email service.",
+      ],
+    });
   });
 
-  it('forgets failed sends to people no longer being sent the newsletter', async () => {
-    recordNewsletterDeliveries(['b@example.com'], false);
-    setLastAttempt('b@example.com', daysAgoIso(8));
+  it('gives a just-sent broadcast time to go out', async () => {
+    recordNewsletterSend({ broadcastId: 'broadcast-1' });
+    broadcastStatus = 'queued';
 
     const res = await GET();
     assert.equal(res.status, 200);
+    assert.equal(broadcastLookups.length, 0);
+  });
+
+  it('stops checking a broadcast after a week', async () => {
+    recordNewsletterSend({ broadcastId: 'broadcast-1' });
+    setLastSendTime(hoursAgoIso(8 * 24));
+    broadcastStatus = 'queued';
+
+    const res = await GET();
+    assert.equal(res.status, 200);
+    assert.equal(broadcastLookups.length, 0);
   });
 
   it('reports submissions the LLM never assessed', async () => {

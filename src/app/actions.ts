@@ -51,13 +51,27 @@ export async function verifyLoginCode(email: string, code: string) {
 export async function newsletterSignUp() {
   const email = requireSessionEmail();
 
-  const { data, error } = await getResend().contacts.create({
+  const resend = getResend();
+  const segmentId = getSegmentId();
+  const { error } = await resend.contacts.create({
     email: email,
     unsubscribed: false,
-    segments: [{ id: getSegmentId() }],
+    segments: [{ id: segmentId }],
   });
+  if (!error) return;
 
-  if (error) throw error;
+  // Someone who unsubscribed through a newsletter's link is still a contact,
+  // just marked unsubscribed, so signing up again re-subscribes them
+  const { error: updateError } = await resend.contacts.update({
+    email,
+    unsubscribed: false,
+  });
+  if (updateError) throw error;
+  const { error: segmentError } = await resend.contacts.segments.add({
+    email,
+    segmentId,
+  });
+  if (segmentError) throw segmentError;
 }
 
 export async function submitSubmission(headline: string, details: string) {

@@ -19,44 +19,25 @@ Object.assign(process.env, {
 });
 
 const realFetch = globalThis.fetch;
-let contacts: { id: string; email: string; unsubscribed: boolean }[] = [];
-let contactsStatus = 200;
-// Batches whose first recipient is in this set fail every attempt
-const failingBatches = new Set<string>();
-const batchAttempts: string[][] = [];
+// null means Resend accepts the broadcast
+let broadcastError: { status: number; name: string } | null = null;
+const broadcastRequests: Record<string, unknown>[] = [];
 
 globalThis.fetch = async (input, init) => {
   const url = String(input);
-  if (url.startsWith('https://api.resend.com/segments/audience/contacts')) {
-    if (contactsStatus !== 200) {
+  if (url === 'https://api.resend.com/broadcasts') {
+    broadcastRequests.push(JSON.parse(String(init?.body)));
+    if (broadcastError) {
       return Response.json(
-        { name: 'application_error', message: 'boom', statusCode: 500 },
-        { status: contactsStatus }
+        {
+          name: broadcastError.name,
+          message: 'details',
+          statusCode: broadcastError.status,
+        },
+        { status: broadcastError.status }
       );
     }
-    // Paginate like the real API
-    const params = new URL(url).searchParams;
-    const limit = Number(params.get('limit') ?? 20);
-    const after = params.get('after');
-    const start = after ? contacts.findIndex(c => c.id === after) + 1 : 0;
-    const page = contacts.slice(start, start + limit);
-    return Response.json({
-      object: 'list',
-      data: page,
-      has_more: start + limit < contacts.length,
-    });
-  }
-  if (url === 'https://api.resend.com/emails/batch') {
-    const emails = JSON.parse(String(init?.body)) as { to: string }[];
-    const recipients = emails.map(email => email.to);
-    batchAttempts.push(recipients);
-    if (failingBatches.has(recipients[0])) {
-      return Response.json(
-        { name: 'application_error', message: 'boom', statusCode: 500 },
-        { status: 500 }
-      );
-    }
-    return Response.json({ data: recipients.map((_, i) => ({ id: `${i}` })) });
+    return Response.json({ id: 'broadcast-1' });
   }
   throw new Error(`unexpected fetch to ${url}`);
 };
@@ -68,9 +49,8 @@ mock.module(
     path.join(process.cwd(), 'src/components/emails/Newsletter.tsx')
   ).href,
   {
-    namedExports: {
-      Newsletter: () => React.createElement('p', null, 'Newsletter'),
-    },
+    defaultExport: ({ unsubscribeLink }: { unsubscribeLink: string }) =>
+      React.createElement('a', { href: unsubscribeLink }, 'Unsubscribe'),
   }
 );
 
@@ -79,6 +59,7 @@ const {
   NEWSLETTER_CRON,
   getDb,
   getLastCronRun,
+  getLatestNewsletterSend,
   insertSubmission,
   setSubmissionApproved,
 } = await import('@/lib/server/db');
@@ -88,23 +69,6 @@ function cronRequest() {
     method: 'POST',
     headers: { Authorization: 'Bearer cron' },
   });
-}
-
-function makeContacts(count: number) {
-  return Array.from({ length: count }, (_, i) => ({
-    id: `contact-${i}`,
-    email: `musician${i}@example.com`,
-    unsubscribed: false,
-  }));
-}
-
-function deliveries() {
-  return getDb()
-    .prepare<
-      [],
-      { email: string; delivered: number }
-    >('SELECT email, delivered FROM newsletter_recipients ORDER BY email')
-    .all();
 }
 
 function unsentCount() {
@@ -120,17 +84,15 @@ describe('POST /api/cron/newsletter', () => {
   beforeEach(() => {
     getDb().exec('DELETE FROM submissions');
     getDb().exec('DELETE FROM cron_runs');
-    getDb().exec('DELETE FROM newsletter_recipients');
+    getDb().exec('DELETE FROM newsletter_sends');
     const submission = insertSubmission({
       headline: 'Drummer wanted',
       details: 'Details',
       user_email: 'poster@example.com',
     });
     setSubmissionApproved(submission.id, true);
-    contacts = makeContacts(3);
-    contactsStatus = 200;
-    failingBatches.clear();
-    batchAttempts.length = 0;
+    broadcastError = null;
+    broadcastRequests.length = 0;
   });
 
   after(() => {
@@ -138,21 +100,24 @@ describe('POST /api/cron/newsletter', () => {
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  it('sends to subscribed contacts and marks submissions sent', async () => {
-    contacts[1].unsubscribed = true;
-
+  it('sends one broadcast to the newsletter segment and marks submissions sent', async () => {
     const res = await POST(cronRequest());
 
     assert.equal(res.status, 200);
-    assert.deepEqual(batchAttempts, [
-      ['musician0@example.com', 'musician2@example.com'],
-    ]);
+    assert.equal(broadcastRequests.length, 1);
+    const body = broadcastRequests[0];
+    assert.equal(body.segment_id, 'audience');
+    assert.equal(body.send, true);
+    assert.equal(body.from, 'NYC Musicians Wanted <test@example.com>');
+    assert.match(String(body.subject), /^NYC Musicians Wanted: /);
+    // Resend fills in each recipient's own unsubscribe link
+    assert.match(
+      String(body.html),
+      /href="\{\{\{RESEND_UNSUBSCRIBE_URL\}\}\}"/
+    );
     assert.equal(unsentCount(), 0);
     assert.ok(getLastCronRun(NEWSLETTER_CRON));
-    assert.deepEqual(deliveries(), [
-      { email: 'musician0@example.com', delivered: 1 },
-      { email: 'musician2@example.com', delivered: 1 },
-    ]);
+    assert.equal(getLatestNewsletterSend()?.broadcast_id, 'broadcast-1');
   });
 
   it('records a run when there is nothing to send', async () => {
@@ -161,8 +126,9 @@ describe('POST /api/cron/newsletter', () => {
     const res = await POST(cronRequest());
 
     assert.equal(res.status, 200);
-    assert.equal(batchAttempts.length, 0);
+    assert.equal(broadcastRequests.length, 0);
     assert.ok(getLastCronRun(NEWSLETTER_CRON));
+    assert.equal(getLatestNewsletterSend(), undefined);
   });
 
   it('does not record a run for an unauthorized request', async () => {
@@ -174,71 +140,22 @@ describe('POST /api/cron/newsletter', () => {
     );
 
     assert.equal(res.status, 401);
+    assert.equal(broadcastRequests.length, 0);
     assert.equal(getLastCronRun(NEWSLETTER_CRON), undefined);
   });
 
-  it('sends to every page of contacts', async () => {
-    contacts = makeContacts(250);
-
-    const res = await POST(cronRequest());
-
-    assert.equal(res.status, 200);
-    const recipients = batchAttempts.flat();
-    assert.equal(recipients.length, 250);
-    assert.equal(new Set(recipients).size, 250);
-    assert.equal(unsentCount(), 0);
-  });
-
-  it('fails without marking sent when contacts cannot be fetched', async () => {
-    contactsStatus = 500;
+  it('leaves submissions unsent and records the failure when Resend rejects the broadcast', async () => {
+    broadcastError = { status: 429, name: 'rate_limit_exceeded' };
 
     const res = await POST(cronRequest());
 
     assert.equal(res.status, 500);
-    assert.equal(batchAttempts.length, 0);
-    assert.equal(unsentCount(), 1);
-  });
-
-  it('leaves submissions unsent when every batch fails', async () => {
-    failingBatches.add('musician0@example.com');
-
-    const res = await POST(cronRequest());
-
-    assert.equal(res.status, 500);
-    assert.equal(batchAttempts.length, 3);
+    // No retry, so a broadcast that went out anyway isn't sent twice
+    assert.equal(broadcastRequests.length, 1);
     assert.equal(unsentCount(), 1);
     assert.equal(getLastCronRun(NEWSLETTER_CRON), undefined);
-  });
-
-  it('marks sent but reports failure when only some batches fail', async () => {
-    contacts = makeContacts(150);
-    failingBatches.add('musician100@example.com');
-
-    const res = await POST(cronRequest());
-
-    assert.equal(res.status, 500);
-    assert.match((await res.json()).message, /1 of 2 batches failed/);
-    // First batch once, second batch three times
-    assert.equal(batchAttempts.length, 4);
-    assert.equal(unsentCount(), 0);
-    const results = deliveries();
-    assert.equal(results.length, 150);
-    assert.equal(results.filter(r => !r.delivered).length, 50);
-    assert.ok(
-      results
-        .filter(r => !r.delivered)
-        .every(r => Number(r.email.match(/\d+/)![0]) >= 100)
-    );
-  });
-
-  it('records every recipient as undelivered when every batch fails', async () => {
-    failingBatches.add('musician0@example.com');
-
-    await POST(cronRequest());
-
-    assert.deepEqual(
-      deliveries().map(r => r.delivered),
-      [0, 0, 0]
-    );
+    const latest = getLatestNewsletterSend();
+    assert.ok(latest);
+    assert.equal(latest.broadcast_id, null);
   });
 });

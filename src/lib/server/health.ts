@@ -3,9 +3,9 @@ import { Resend } from 'resend';
 import { ASSESSMENT_MODEL } from './ai';
 import {
   NEWSLETTER_CRON,
-  countUndeliveredNewsletterRecipients,
   getDb,
   getLastCronRun,
+  getLatestNewsletterSend,
 } from './db';
 
 // Read-only checks behind GET /health, polled daily by the project monitor.
@@ -24,9 +24,11 @@ const HOUR_MS = 60 * 60 * 1000;
 // should never wait longer than that. Allow an extra day of slack for both.
 const NEWSLETTER_MAX_PENDING_HOURS = 5 * 24;
 const NEWSLETTER_CRON_MAX_GAP_HOURS = 5 * 24;
-// Only count failed sends to people sent the newsletter this recently, so
-// someone who unsubscribed or was removed stops counting after a week
-const DELIVERY_LOOKBACK_HOURS = 7 * 24;
+// Resend sends a broadcast within minutes; allow plenty of slack before
+// treating one that hasn't gone out as stuck
+const BROADCAST_GRACE_HOURS = 1;
+// Stop checking an old broadcast, e.g. one deleted in the Resend dashboard
+const BROADCAST_LOOKBACK_HOURS = 7 * 24;
 // Submissions are assessed by the LLM right after they are created
 const ASSESSMENT_GRACE_HOURS = 1;
 // Ignore unassessed submissions older than this so a single historical
@@ -165,14 +167,29 @@ export const checks: Check[] = [
   [
     'newsletter-delivery',
     async () => {
-      // Whatever the cause (quota, outage, bad address), a subscriber whose
-      // latest newsletter didn't go out has missed those posts for good
-      const count = countUndeliveredNewsletterRecipients(
-        hoursAgoIso(DELIVERY_LOOKBACK_HOURS)
-      );
-      if (count > 0) {
+      const latest = getLatestNewsletterSend();
+      if (!latest) return;
+      // Stays failing until a later run gets a broadcast out, since the
+      // posts it carried are still waiting
+      if (!latest.broadcast_id) {
         throw new HealthError(
-          `${plural(count, 'subscriber')} didn't get the latest newsletter because sending failed.`
+          'The email service rejected the latest newsletter, so subscribers never got it.'
+        );
+      }
+      const hours = hoursSince(latest.attempted_at);
+      if (hours < BROADCAST_GRACE_HOURS || hours > BROADCAST_LOOKBACK_HOURS) {
+        return;
+      }
+      const key = process.env.RESEND_API_KEY;
+      // The resend check reports a missing key
+      if (!key) return;
+      const { data, error } = await new Resend(key).broadcasts.get(
+        latest.broadcast_id
+      );
+      if (error) throw new Error(`Resend error ${error.name}`);
+      if (data.status !== 'sent') {
+        throw new HealthError(
+          `The latest newsletter still hasn't gone out ${plural(Math.floor(hours), 'hour')} after it was handed to the email service.`
         );
       }
     },
