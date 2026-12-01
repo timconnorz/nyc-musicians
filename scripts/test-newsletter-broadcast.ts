@@ -7,13 +7,20 @@
 // It creates the test segment if needed, adds your address and Resend's
 // delivered@resend.dev test inbox to it, sends the newsletter through the
 // same code as the cron job, then waits for Resend to report delivery.
+//
+// To look again at a broadcast already sent, without sending another:
+//
+//   RESEND_API_KEY=... RESEND_FROM_EMAIL=... \
+//     pnpm tsx scripts/test-newsletter-broadcast.ts --check <broadcast id>
 import { Resend } from 'resend';
+import type { BroadcastRecipientEventType } from 'resend';
 import { sendNewsletterBroadcast } from '@/lib/server/newsletter';
 
 const TEST_SEGMENT_NAME = 'Newsletter test';
 const RESEND_TEST_INBOX = 'delivered@resend.dev';
 
-const testEmail = process.argv[2];
+const checkOnly = process.argv[2] === '--check';
+const testEmail = process.argv[checkOnly ? 3 : 2];
 if (
   !testEmail ||
   !process.env.RESEND_API_KEY ||
@@ -65,7 +72,40 @@ async function addToSegment(email: string, segmentId: string) {
   );
 }
 
+const EVENT_TYPES: BroadcastRecipientEventType[] = [
+  'sent',
+  'delivered',
+  'bounced',
+  'suppressed',
+  'complained',
+  'unsubscribed',
+];
+
+/** Every recipient event Resend has recorded for the broadcast, by type */
+async function recipientsByType(broadcastId: string) {
+  const result: Partial<Record<BroadcastRecipientEventType, string[]>> = {};
+  for (const type of EVENT_TYPES) {
+    const { data } = check(
+      `List ${type} recipients`,
+      await resend.broadcasts.recipients(broadcastId, { type })
+    );
+    if (data.length) result[type] = data.map(r => r.email);
+  }
+  return result;
+}
+
+async function checkBroadcast(broadcastId: string) {
+  const broadcast = check(
+    'Get broadcast',
+    await resend.broadcasts.get(broadcastId)
+  );
+  console.log(`Broadcast status: ${broadcast.status}`);
+  console.log('Recipients by event:', await recipientsByType(broadcastId));
+}
+
 async function main() {
+  if (checkOnly) return checkBroadcast(testEmail);
+
   const segmentId = await findOrCreateTestSegment();
   console.log(`Test segment: ${segmentId}`);
   for (const email of [testEmail, RESEND_TEST_INBOX]) {
@@ -106,25 +146,23 @@ async function main() {
     await new Promise(resolve => setTimeout(resolve, 5000));
   }
 
-  // Delivery events can lag the sent status by a little
-  for (let i = 0; i < 12; i++) {
-    const delivered = check(
-      'List delivered recipients',
-      await resend.broadcasts.recipients(broadcastId, { type: 'delivered' })
-    );
-    const emails = delivered.data.map(r => r.email);
-    console.log('Delivered to:', emails);
-    if (emails.length >= contacts.data.filter(c => !c.unsubscribed).length) {
+  // Delivery events can lag the sent status, sometimes by minutes
+  const expected = contacts.data.filter(c => !c.unsubscribed).length;
+  for (let i = 0; i < 18; i++) {
+    const events = await recipientsByType(broadcastId);
+    console.log('Recipients by event:', events);
+    if ((events.delivered?.length ?? 0) >= expected) {
       console.log(
         `\nOK. Set NEWSLETTER_TEST_SEGMENT_ID=${segmentId} on Railway to use /api/test-newsletter.`
       );
       return;
     }
-    await new Promise(resolve => setTimeout(resolve, 5000));
+    await new Promise(resolve => setTimeout(resolve, 10000));
   }
-  throw new Error(
-    'Not every test contact was reported delivered within a minute'
+  console.log(
+    `\nNot every test contact was reported delivered within 3 minutes. Check again later with --check ${broadcastId}`
   );
+  process.exit(1);
 }
 
 main().catch(error => {
