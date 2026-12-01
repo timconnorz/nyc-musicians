@@ -1,7 +1,12 @@
 import { NextResponse } from 'next/server';
 import { Resend } from 'resend';
 import { ASSESSMENT_MODEL } from './ai';
-import { NEWSLETTER_CRON, getDb, getLastCronRun } from './db';
+import {
+  NEWSLETTER_CRON,
+  countUndeliveredNewsletterRecipients,
+  getDb,
+  getLastCronRun,
+} from './db';
 
 // Read-only checks behind GET /health, polled daily by the project monitor.
 // Every error string can wake someone up, so only report things that mean
@@ -19,6 +24,9 @@ const HOUR_MS = 60 * 60 * 1000;
 // should never wait longer than that. Allow an extra day of slack for both.
 const NEWSLETTER_MAX_PENDING_HOURS = 5 * 24;
 const NEWSLETTER_CRON_MAX_GAP_HOURS = 5 * 24;
+// Only count failed sends to people sent the newsletter this recently, so
+// someone who unsubscribed or was removed stops counting after a week
+const DELIVERY_LOOKBACK_HOURS = 7 * 24;
 // Submissions are assessed by the LLM right after they are created
 const ASSESSMENT_GRACE_HOURS = 1;
 // Ignore unassessed submissions older than this so a single historical
@@ -42,6 +50,7 @@ const CHECK_LABELS: Record<string, string> = {
   db: 'database',
   newsletter: 'newsletter',
   'newsletter-cron': 'newsletter job',
+  'newsletter-delivery': 'newsletter delivery',
   assessment: 'post screening',
   anthropic: 'Anthropic',
   resend: 'email service',
@@ -149,6 +158,21 @@ export const checks: Check[] = [
       if (hours > NEWSLETTER_CRON_MAX_GAP_HOURS) {
         throw new HealthError(
           `The newsletter job hasn't run successfully in ${plural(Math.floor(hours / 24), 'day')}.`
+        );
+      }
+    },
+  ],
+  [
+    'newsletter-delivery',
+    async () => {
+      // Whatever the cause (quota, outage, bad address), a subscriber whose
+      // latest newsletter didn't go out has missed those posts for good
+      const count = countUndeliveredNewsletterRecipients(
+        hoursAgoIso(DELIVERY_LOOKBACK_HOURS)
+      );
+      if (count > 0) {
+        throw new HealthError(
+          `${plural(count, 'subscriber')} didn't get the latest newsletter because sending failed.`
         );
       }
     },
