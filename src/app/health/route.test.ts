@@ -23,6 +23,8 @@ let anthropicStatus = 200;
 // null means a healthy segment lookup
 let resendError: { status: number; name: string } | null = null;
 let broadcastStatus = 'sent';
+let contactCount = 0;
+const contactPageRequests: string[] = [];
 const broadcastLookups: string[] = [];
 
 const { GET } = await import('./route');
@@ -54,6 +56,24 @@ describe('GET /health', () => {
       const url = String(input);
       if (url.startsWith('https://api.anthropic.com/')) {
         return new Response('{}', { status: anthropicStatus });
+      }
+      if (url.startsWith('https://api.resend.com/contacts')) {
+        contactPageRequests.push(url);
+        // Paginate like the real API, with contact IDs c0, c1, ...
+        const params = new URL(url).searchParams;
+        const limit = Number(params.get('limit') ?? 20);
+        const after = params.get('after');
+        const start = after ? Number(after.slice(1)) + 1 : 0;
+        const end = Math.min(start + limit, contactCount);
+        const data = [];
+        for (let i = start; i < end; i++) {
+          data.push({ id: `c${i}`, email: `m${i}@example.com` });
+        }
+        return Response.json({
+          object: 'list',
+          data,
+          has_more: end < contactCount,
+        });
       }
       if (url.startsWith('https://api.resend.com/broadcasts/')) {
         const id = url.split('/').pop()!;
@@ -94,6 +114,8 @@ describe('GET /health', () => {
     getDb().exec('DELETE FROM newsletter_sends');
     broadcastStatus = 'sent';
     broadcastLookups.length = 0;
+    contactCount = 169;
+    contactPageRequests.length = 0;
     recordCronRun(NEWSLETTER_CRON);
   });
 
@@ -204,6 +226,27 @@ describe('GET /health', () => {
     const res = await GET();
     assert.equal(res.status, 200);
     assert.equal(broadcastLookups.length, 0);
+  });
+
+  it('allows exactly 1,000 contacts', async () => {
+    contactCount = 1000;
+
+    const res = await GET();
+    assert.equal(res.status, 200);
+  });
+
+  it('reports more contacts than the free plan allows', async () => {
+    contactCount = 5000;
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        "The email service has over 1,000 contacts, the free plan's limit, so newsletters may not reach everyone.",
+      ],
+    });
+    // Stops counting once past the limit
+    assert.equal(contactPageRequests.length, 11);
   });
 
   it('reports submissions the LLM never assessed', async () => {
@@ -388,6 +431,16 @@ describe('runChecks', () => {
       'The hang check timed out after 50 milliseconds.',
     ]);
     assert.ok(Date.now() - started < 1000);
+  });
+
+  it("uses a check's own timeout over the default", async () => {
+    const errors = await runChecks(
+      [['contacts', () => new Promise(() => {}), 50]],
+      60_000
+    );
+    assert.deepEqual(errors, [
+      'The contact limit check timed out after 50 milliseconds.',
+    ]);
   });
 
   it('names the check in plain English when it times out', async () => {
