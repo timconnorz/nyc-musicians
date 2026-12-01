@@ -1,6 +1,7 @@
 import https from 'https';
 import http from 'http';
 import dotenv from 'dotenv';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, resolve } from 'path';
 import { NextResponse } from 'next/server';
@@ -8,14 +9,12 @@ import { NextResponse } from 'next/server';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-// In production, environment variables are typically set directly in the environment
-// rather than loaded from a .env file
-const envPath =
-  process.env.NODE_ENV === 'production'
-    ? undefined
-    : resolve(__dirname, '.env.local');
+// Locally, variables come from .env.local. On Railway there is no such file
+// and they are set on the service. Check for the file itself rather than
+// NODE_ENV, which nothing sets when this runs under plain tsx.
+const envPath = resolve(__dirname, '.env.local');
 
-if (envPath) {
+if (fs.existsSync(envPath)) {
   console.log('Loading .env file from:', envPath);
   const result = dotenv.config({ path: envPath });
   if (result.error) {
@@ -25,7 +24,7 @@ if (envPath) {
     console.log('.env file loaded successfully');
   }
 } else {
-  console.log('Running in production mode, using environment variables');
+  console.log('No .env.local found, using environment variables');
 }
 
 const baseUrl = process.env.NEXT_PUBLIC_APP_URL;
