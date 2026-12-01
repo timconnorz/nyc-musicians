@@ -4,15 +4,10 @@ import {
   getUnsentApprovedSubmissions,
   markSubmissionsSent,
   recordCronRun,
-  recordNewsletterDeliveries,
+  recordNewsletterSend,
 } from '@/lib/server/db';
-import {
-  getResend,
-  fromString,
-  listSegmentContacts,
-} from '@/lib/server/resend';
-import { Newsletter } from '@/components/emails/Newsletter';
-import { generateUnsubscribeLink } from '@/lib/server/resend';
+import { sendNewsletterBroadcast } from '@/lib/server/newsletter';
+import { getSegmentId } from '@/lib/server/resend';
 import { assessPendingSubmissions } from '@/lib/server/ai';
 
 export async function POST(request: Request) {
@@ -81,118 +76,32 @@ async function runNewsletter(request: Request) {
 
     console.log(`Found ${submissions?.length} submissions to send`);
 
-    // Get the newsletter segment's contacts
-    console.log('Initializing Resend client...');
-    const resend = getResend();
-    console.log('Fetching contacts from Resend...');
-
-    const contacts = (await listSegmentContacts()).filter(
-      contact => !contact.unsubscribed
-    );
-    console.log('Resend contacts fetch successful');
-
-    if (!contacts.length) {
-      console.log('No contacts to send to');
-      return NextResponse.json({
-        message: 'No contacts to send to',
+    console.log('Sending newsletter broadcast...');
+    let broadcastId: string;
+    try {
+      broadcastId = await sendNewsletterBroadcast({
+        segmentId: getSegmentId(),
+        submissions,
+        name: `Newsletter ${new Date().toISOString().slice(0, 10)}`,
       });
+    } catch (error) {
+      // Leave the submissions unsent so the next run retries them
+      recordNewsletterSend({ broadcastId: null });
+      throw error;
     }
-
-    console.log(`Found ${contacts.length} contacts to send to`);
-
-    // Get today's date in the format "Jan 12, 2023"
-    const today = new Date().toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    });
-
-    // Send in batches of 100 contacts, retrying a failed batch a couple of
-    // times before giving up on it
-    const sendBatch = async (batch: typeof contacts) => {
-      const emails = batch.map(contact => {
-        const unsubscribeLink = generateUnsubscribeLink(contact.id);
-        return {
-          to: contact.email,
-          from: fromString,
-          subject: `NYC Musicians Wanted: ${today}`,
-          react: Newsletter({
-            date: today,
-            submissions,
-            unsubscribeLink,
-          }),
-          headers: {
-            'List-Unsubscribe': `<${unsubscribeLink}>`,
-            'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-          },
-        };
-      });
-
-      let sent = false;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        const { error } = await resend.batch.send(emails);
-        if (!error) {
-          sent = true;
-          break;
-        }
-        console.error(
-          `Error sending batch (attempt ${attempt}): ${error.name}: ${error.message}`
-        );
-        if (attempt < 3) {
-          await new Promise(resolve => setTimeout(resolve, attempt * 2000));
-        }
-      }
-      // For /health. A failure here must not fail the run, or batches that
-      // already went out would be sent again next time.
-      try {
-        recordNewsletterDeliveries(
-          batch.map(contact => contact.email),
-          sent
-        );
-      } catch (error) {
-        console.error('Failed to record newsletter deliveries:', error);
-      }
-      return sent;
-    };
-
-    const batches = [];
-    for (let i = 0; i < contacts.length; i += 100) {
-      batches.push(contacts.slice(i, i + 100));
-    }
-    const results = await Promise.all(batches.map(sendBatch));
-    const failures = results.filter(sent => !sent).length;
-
-    // If nothing went out, leave the submissions unsent so the next run
-    // retries them. Otherwise mark them sent so the batches that did go out
-    // aren't sent the same newsletter again.
-    if (failures === batches.length) {
-      console.log('Every batch failed to send');
-      return NextResponse.json(
-        {
-          message: 'Every batch failed to send',
-        },
-        { status: 500 }
-      );
-    }
-
-    // Update the submissions sent_at values
     markSubmissionsSent(submissions.map(submission => submission.id));
-
-    if (failures > 0) {
-      console.log(
-        `Sent ${submissions.length} submissions, but ${failures} of ${batches.length} batches failed`
-      );
-      return NextResponse.json(
-        {
-          message: `Sent ${submissions.length} submissions, but ${failures} of ${batches.length} batches failed`,
-        },
-        { status: 500 }
-      );
+    // Only for /health, so a failure here mustn't fail a run that sent
+    try {
+      recordNewsletterSend({ broadcastId });
+    } catch (error) {
+      console.error('Failed to record newsletter send:', error);
     }
 
-    console.log(`Successfully sent out ${submissions?.length} submissions`);
+    console.log(
+      `Sent ${submissions.length} submissions in broadcast ${broadcastId}`
+    );
     return NextResponse.json({
-      message: `Cron Completed! Sent ${submissions?.length} submissions`,
+      message: `Cron Completed! Sent ${submissions.length} submissions`,
     });
   } catch (error) {
     console.error('Error in weekly cron job:', error);

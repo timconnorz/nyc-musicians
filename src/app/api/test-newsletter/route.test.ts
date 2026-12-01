@@ -11,27 +11,23 @@ Object.assign(process.env, {
   RESEND_AUDIENCE_ID: 'audience',
   UNSUBSCRIBE_KEY: 'test',
   CRON_KEY: 'cron',
+  NEWSLETTER_TEST_SEGMENT_ID: 'test-segment',
 });
 
 let sendStatus = 200;
+const broadcastRequests: Record<string, unknown>[] = [];
 
-globalThis.fetch = async input => {
+globalThis.fetch = async (input, init) => {
   const url = String(input);
-  if (url.startsWith('https://api.resend.com/segments/audience/contacts')) {
-    return Response.json({
-      object: 'list',
-      data: [{ id: 'tim', email: 's@timconnors.co', unsubscribed: false }],
-      has_more: false,
-    });
-  }
-  if (url === 'https://api.resend.com/emails') {
+  if (url === 'https://api.resend.com/broadcasts') {
+    broadcastRequests.push(JSON.parse(String(init?.body)));
     if (sendStatus !== 200) {
       return Response.json(
         { name: 'validation_error', message: 'bad from', statusCode: 422 },
         { status: sendStatus }
       );
     }
-    return Response.json({ id: 'email' });
+    return Response.json({ id: 'broadcast-test' });
   }
   throw new Error(`unexpected fetch to ${url}`);
 };
@@ -43,9 +39,7 @@ mock.module(
     path.join(process.cwd(), 'src/components/emails/Newsletter.tsx')
   ).href,
   {
-    namedExports: {
-      Newsletter: () => React.createElement('p', null, 'Newsletter'),
-    },
+    defaultExport: () => React.createElement('p', null, 'Newsletter'),
   }
 );
 
@@ -61,14 +55,30 @@ function testRequest() {
 describe('POST /api/test-newsletter', () => {
   beforeEach(() => {
     sendStatus = 200;
+    broadcastRequests.length = 0;
+    process.env.NEWSLETTER_TEST_SEGMENT_ID = 'test-segment';
   });
 
-  it('returns 200 when Resend accepts the email', async () => {
+  it('sends a broadcast to the test segment only', async () => {
     const res = await POST(testRequest());
     assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      message: 'Done',
+      broadcastId: 'broadcast-test',
+    });
+    assert.equal(broadcastRequests.length, 1);
+    assert.equal(broadcastRequests[0].segment_id, 'test-segment');
+    assert.equal(broadcastRequests[0].send, true);
   });
 
-  it('returns 500 when Resend rejects the email', async () => {
+  it('refuses to send without a test segment', async () => {
+    delete process.env.NEWSLETTER_TEST_SEGMENT_ID;
+    const res = await POST(testRequest());
+    assert.equal(res.status, 500);
+    assert.equal(broadcastRequests.length, 0);
+  });
+
+  it('returns 500 when Resend rejects the broadcast', async () => {
     sendStatus = 422;
     const res = await POST(testRequest());
     assert.equal(res.status, 500);
