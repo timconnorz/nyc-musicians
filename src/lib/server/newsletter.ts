@@ -1,7 +1,14 @@
-// Default import: under tsx (scripts, tests) Node can't see a .tsx file's
-// named exports
-import Newsletter from '@/components/emails/Newsletter';
+import NewsletterExport from '@/components/emails/Newsletter';
 import { fromString, getResend } from './resend';
+
+// Under plain Node (tsx scripts) the .tsx template loads as CommonJS, so the
+// default import is its whole exports object rather than the component, and
+// a named import fails outright. Next and the test mocks give the component.
+const Newsletter =
+  typeof NewsletterExport === 'function'
+    ? NewsletterExport
+    : (NewsletterExport as unknown as { default: typeof NewsletterExport })
+        .default;
 
 // Resend swaps this for each recipient's own unsubscribe link, and marks the
 // contact unsubscribed when they use it
