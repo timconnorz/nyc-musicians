@@ -20,6 +20,8 @@ const env = {
 
 const realFetch = globalThis.fetch;
 let anthropicStatus = 200;
+// null means a healthy segment lookup
+let resendError: { status: number; name: string } | null = null;
 
 const { GET } = await import('./route');
 const { healthResponse, runChecks } = await import('@/lib/server/health');
@@ -45,6 +47,16 @@ describe('GET /health', () => {
         return new Response('{}', { status: anthropicStatus });
       }
       if (url.startsWith('https://api.resend.com/')) {
+        if (resendError) {
+          return Response.json(
+            {
+              name: resendError.name,
+              message: 'details',
+              statusCode: resendError.status,
+            },
+            { status: resendError.status }
+          );
+        }
         return Response.json({ id: 'audience', name: 'Newsletter' });
       }
       throw new Error(`unexpected fetch to ${url}`);
@@ -59,6 +71,7 @@ describe('GET /health', () => {
   beforeEach(() => {
     Object.assign(process.env, env);
     anthropicStatus = 200;
+    resendError = null;
     getDb().exec('DELETE FROM submissions');
     recordCronRun(NEWSLETTER_CRON);
   });
@@ -82,7 +95,9 @@ describe('GET /health', () => {
     const res = await GET();
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), {
-      errors: ['newsletter: approved post unsent for 10d'],
+      errors: [
+        'An approved post has been waiting 10 days to go out in the newsletter.',
+      ],
     });
   });
 
@@ -92,7 +107,7 @@ describe('GET /health', () => {
     const res = await GET();
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), {
-      errors: ['newsletter-cron: no successful run in 6d'],
+      errors: ["The newsletter job hasn't run successfully in 6 days."],
     });
   });
 
@@ -109,7 +124,9 @@ describe('GET /health', () => {
     const res = await GET();
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), {
-      errors: ['newsletter-cron: no successful run recorded'],
+      errors: [
+        'The newsletter job has no record of ever running successfully.',
+      ],
     });
   });
 
@@ -124,7 +141,25 @@ describe('GET /health', () => {
     const res = await GET();
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), {
-      errors: ['assessment: 1 submission not assessed after 1h'],
+      errors: [
+        'There is 1 submission that has waited over 1 hour to be screened.',
+      ],
+    });
+  });
+
+  it('uses the plural for several unassessed submissions', async () => {
+    const insert = getDb().prepare(
+      `INSERT INTO submissions (created_at, headline, details, user_email)
+       VALUES (?, 'Bassist wanted', 'Details', 'a@example.com')`
+    );
+    for (let i = 0; i < 3; i++) insert.run(daysAgoIso(1));
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        'There are 3 submissions that have waited over 1 hour to be screened.',
+      ],
     });
   });
 
@@ -136,8 +171,128 @@ describe('GET /health', () => {
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), {
       errors: [
-        'env: CRON_KEY missing',
-        'anthropic: model claude-haiku-5-5 not found',
+        'The CRON_KEY setting is missing on Railway.',
+        "Anthropic can't find the claude-haiku-5-5 model, so new posts can't be screened.",
+      ],
+    });
+  });
+
+  it('lists several missing env vars in one sentence', async () => {
+    delete process.env.CRON_KEY;
+    delete process.env.SESSION_SECRET;
+    delete process.env.UNSUBSCRIBE_KEY;
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        'The SESSION_SECRET, UNSUBSCRIBE_KEY and CRON_KEY settings are missing on Railway.',
+      ],
+    });
+  });
+
+  it('counts missing env vars when naming them all would be too long', async () => {
+    for (const name of [
+      'NEXT_PUBLIC_APP_URL',
+      'SESSION_SECRET',
+      'RESEND_FROM_EMAIL',
+      'UNSUBSCRIBE_KEY',
+      'CRON_KEY',
+    ]) {
+      delete process.env[name];
+    }
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        'Railway is missing 5 required settings. Details are in the Railway logs.',
+      ],
+    });
+  });
+
+  it('reports a missing Anthropic API key', async () => {
+    delete process.env.ANTHROPIC_API_KEY;
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        'The ANTHROPIC_API_KEY setting is missing on Railway.',
+        "There's no Anthropic API key, so new posts can't be screened.",
+      ],
+    });
+  });
+
+  it('reports a rejected Anthropic API key', async () => {
+    anthropicStatus = 401;
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        "Anthropic rejected the API key, so new posts can't be screened.",
+      ],
+    });
+  });
+
+  it('reports an unexpected Anthropic response generically', async () => {
+    anthropicStatus = 500;
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        'The Anthropic check failed unexpectedly. Details are in the Railway logs.',
+      ],
+    });
+  });
+
+  it('reports an email service that is not set up', async () => {
+    delete process.env.RESEND_AUDIENCE_ID;
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        'The RESEND_AUDIENCE_ID setting is missing on Railway.',
+        "The email service isn't set up, so the newsletter can't be sent.",
+      ],
+    });
+  });
+
+  it('reports a missing newsletter segment', async () => {
+    resendError = { status: 404, name: 'not_found' };
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        "The email service can't find the newsletter's subscriber list.",
+      ],
+    });
+  });
+
+  it('reports a rejected email service API key', async () => {
+    resendError = { status: 403, name: 'invalid_api_key' };
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        "The email service rejected the API key, so emails can't be sent.",
+      ],
+    });
+  });
+
+  it('reports an unexpected email service error generically', async () => {
+    resendError = { status: 500, name: 'internal_server_error' };
+
+    const res = await GET();
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        'The email service check failed unexpectedly. Details are in the Railway logs.',
       ],
     });
   });
@@ -153,8 +308,25 @@ describe('runChecks', () => {
       ],
       50
     );
-    assert.deepEqual(errors, ['hang: timeout after 50ms']);
+    assert.deepEqual(errors, [
+      'The hang check timed out after 50 milliseconds.',
+    ]);
     assert.ok(Date.now() - started < 1000);
+  });
+
+  it('names the check in plain English when it times out', async () => {
+    const errors = await runChecks([['db', () => new Promise(() => {})]], 1000);
+    assert.deepEqual(errors, ['The database check timed out after 1 second.']);
+  });
+
+  it('describes the default 3-second timeout in seconds', async () => {
+    const errors = await runChecks(
+      [['newsletter-cron', () => new Promise(() => {})]],
+      3000
+    );
+    assert.deepEqual(errors, [
+      'The newsletter job check timed out after 3 seconds.',
+    ]);
   });
 
   it('never leaks secrets from a failing dependency', async () => {
@@ -173,6 +345,20 @@ describe('runChecks', () => {
       assert.ok(!text.includes(secret), `response leaked ${secret}`);
     }
     assert.equal(res.status, 503);
-    assert.deepEqual(JSON.parse(text), { errors: ['db: check failed'] });
+    assert.deepEqual(JSON.parse(text), {
+      errors: [
+        'The database check failed unexpectedly. Details are in the Railway logs.',
+      ],
+    });
+  });
+
+  it('reports a failure of the check runner itself', async () => {
+    const res = await healthResponse(null as unknown as []);
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), {
+      errors: [
+        'The health check itself failed unexpectedly. Details are in the Railway logs.',
+      ],
+    });
   });
 });
